@@ -4,7 +4,11 @@ Batch audio-analysis tooling for extracting transient-focused spectral metrics f
 
 ## Status
 
-Repository-ready extraction from a larger local project. Intended for offline analysis workflows and report generation.
+Standalone repository extracted from a larger local project.
+
+Current release: `v0.1.0`
+
+Intended for offline analysis workflows, report generation, and follow-on tooling that needs reproducible transient-oriented spectral summaries.
 
 ## What It Does
 
