@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate bash syntax
+        run: |
+          bash -n scripts/analyze_transients.sh
+          bash -n scripts/test.sh
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Run shellcheck
+        run: |
+          shellcheck scripts/analyze_transients.sh
+          shellcheck scripts/test.sh
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install runtime dependencies
+        run: python -m pip install numpy
+      - name: Embedded analyzer syntax check
+        run: python -m py_compile <(python - <<'PY'
+import pathlib
+text = pathlib.Path("scripts/analyze_transients.sh").read_text()
+start = text.index("<<'PY'\n") + len("<<'PY'\n")
+end = text.index("\nPY\n", start)
+print(text[start:end])
+PY
+)

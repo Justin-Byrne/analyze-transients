@@ -2,6 +2,10 @@
 
 Batch audio-analysis tooling for extracting transient-focused spectral metrics from `.ogg` files.
 
+## Status
+
+Repository-ready extraction from a larger local project. Intended for offline analysis workflows and report generation.
+
 ## What It Does
 
 - scans a directory tree for `.ogg` files
@@ -51,3 +55,4 @@ Example:
 
 - generated `analysis-*` output folders are intentionally not included in this repo
 - the tool is designed for offline analysis, not real-time monitoring
+- CI validates shell syntax and basic static analysis
