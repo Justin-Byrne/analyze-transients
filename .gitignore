@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# Analysis outputs
+analysis-*/
+ogg_reports/
+*.log
+*.tmp
+*.wav

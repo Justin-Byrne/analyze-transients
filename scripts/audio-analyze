@@ -1,0 +1,853 @@
+#!/usr/bin/env python3
+"""
+audio-analyze
+
+Batch audio analysis for .ogg files with:
+- dependency checks
+- recursive scanning
+- parallel processing
+- progress display
+- CSV + PNG + HTML reports
+- grouped composite summary sheets
+
+Example:
+  audio-analyze ./samples --report ./analysis
+
+Requirements:
+  - ffmpeg
+  - ffprobe
+  - Python 3.9+
+  - numpy
+  - matplotlib (optional but strongly recommended for PNG/HTML thumbnails)
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+import wave
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, List, Optional
+
+# ---------- Optional imports ----------
+try:
+    import numpy as np
+except Exception as exc:  # pragma: no cover
+    print(f"Fatal: numpy is required but could not be imported: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.image as mpimg
+    HAVE_MPL = True
+except Exception:
+    HAVE_MPL = False
+
+try:
+    from tqdm import tqdm  # optional
+    HAVE_TQDM = True
+except Exception:
+    HAVE_TQDM = False
+
+VISUAL_TYPES = [
+    ("spectrogram.png", "Spectrograms"),
+    ("top_bands_change.png", "Top Bands by Total Change"),
+    ("top_bands_rise.png", "Top Bands by Max Rise"),
+    ("top_bands_peak.png", "Top Bands by Peak Magnitude"),
+    ("flux.png", "Positive Spectral Flux"),
+]
+
+# ---------- Data structures ----------
+@dataclass
+class Settings:
+    sample_rate: int = 48000
+    window_size: int = 2048
+    hop_size: int = 128
+    band_width_hz: int = 100
+    top_n_bands: int = 12
+    workers: int = max(1, (os.cpu_count() or 4) - 1)
+    html: bool = True
+    visuals: bool = True
+
+@dataclass
+class JobResult:
+    input_path: str
+    output_dir: str
+    ok: bool
+    error: str = ""
+    duration_s: Optional[float] = None
+    sample_rate_hz: Optional[int] = None
+    frames: Optional[int] = None
+    top_peak_freq_hz: Optional[float] = None
+    top_peak_magnitude: Optional[float] = None
+    top_peak_time_s: Optional[float] = None
+    top_rise_freq_hz: Optional[float] = None
+    top_rise_value: Optional[float] = None
+    top_rise_time_s: Optional[float] = None
+    top_change_freq_hz: Optional[float] = None
+    top_change_value: Optional[float] = None
+    top_band_lo_hz: Optional[float] = None
+    top_band_hi_hz: Optional[float] = None
+    top_band_total_change: Optional[float] = None
+    top_band_rise: Optional[float] = None
+    top_band_peak: Optional[float] = None
+    visuals_generated: List[str] | None = None
+
+# ---------- Utility ----------
+def eprint(*args, **kwargs):
+    print(*args, file=sys.stderr, **kwargs)
+
+def expand(path: str | Path) -> Path:
+    return Path(os.path.expanduser(str(path))).resolve()
+
+def command_exists(name: str) -> bool:
+    return shutil.which(name) is not None
+
+def sanitize_path(p: Path) -> str:
+    s = str(p)
+    s = s.lstrip("/")
+    s = s.replace("/", "__").replace(" ", "_")
+    out = []
+    for ch in s:
+        out.append(ch if ch.isalnum() or ch in "._-" else "_")
+    return "".join(out)
+
+def ffprobe_duration(path: Path) -> Optional[float]:
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return None
+    if p.returncode != 0:
+        return None
+    try:
+        return float(p.stdout.strip())
+    except Exception:
+        return None
+
+def decode_to_wav(src_path: Path, wav_path: Path, sr: int) -> None:
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src_path),
+        "-ac", "1",
+        "-ar", str(sr),
+        "-c:a", "pcm_s16le",
+        str(wav_path),
+    ]
+    subprocess.run(cmd, check=True)
+
+def read_wav_mono(path: Path):
+    with wave.open(str(path), "rb") as wf:
+        sr = wf.getframerate()
+        n = wf.getnframes()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        raw = wf.readframes(n)
+
+    if sw == 2:
+        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sw == 4:
+        x = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise RuntimeError(f"Unsupported sample width: {sw} bytes")
+    if ch > 1:
+        x = x.reshape(-1, ch).mean(axis=1)
+    return sr, x
+
+def write_csv(path: Path, header: list[str], rows: Iterable[Iterable]):
+    with path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+
+def hz_label(lo: float, hi: float) -> str:
+    return f"{int(round(lo))}-{int(round(hi))} Hz"
+
+# ---------- Analysis core ----------
+def analyze_audio(x, sr: int, win_size: int, hop: int, band_width: int):
+    if len(x) < win_size:
+        raise RuntimeError("Audio too short for chosen window size")
+
+    window = np.hanning(win_size)
+    frames = []
+    for start in range(0, len(x) - win_size + 1, hop):
+        frame = x[start:start + win_size] * window
+        spec = np.abs(np.fft.rfft(frame))
+        frames.append(spec)
+
+    S = np.array(frames)
+    if S.shape[0] < 2:
+        raise RuntimeError("Not enough frames for change analysis")
+
+    freqs = np.fft.rfftfreq(win_size, d=1.0 / sr)
+    times = np.arange(S.shape[0]) * hop / sr
+
+    dS = np.diff(S, axis=0)
+    pos_dS = np.maximum(dS, 0.0)
+
+    peak_mag_per_bin = S.max(axis=0)
+    peak_time_idx_per_bin = np.argmax(S, axis=0)
+    peak_time_per_bin = times[peak_time_idx_per_bin]
+
+    max_rise_per_bin = pos_dS.max(axis=0)
+    rise_time_idx_per_bin = np.argmax(pos_dS, axis=0)
+    rise_time_per_bin = times[rise_time_idx_per_bin + 1]
+
+    total_change_per_bin = np.abs(dS).sum(axis=0)
+    total_positive_flux_per_frame = pos_dS.sum(axis=1)
+
+    start_bin = 1 if len(freqs) > 1 else 0
+
+    bins_peak_rows = []
+    bins_rise_rows = []
+    bins_change_rows = []
+
+    for i in range(start_bin, len(freqs)):
+        bins_peak_rows.append([i, float(freqs[i]), float(peak_mag_per_bin[i]), float(peak_time_per_bin[i])])
+        bins_rise_rows.append([i, float(freqs[i]), float(max_rise_per_bin[i]), float(rise_time_per_bin[i])])
+        bins_change_rows.append([i, float(freqs[i]), float(total_change_per_bin[i])])
+
+    max_freq = freqs[-1]
+    num_bands = int(math.ceil(max_freq / band_width))
+    band_rows = []
+
+    for b in range(num_bands):
+        lo = b * band_width
+        hi = min((b + 1) * band_width, max_freq + 1e-9)
+        idx = np.where((freqs >= lo) & (freqs < hi))[0]
+        idx = idx[idx >= start_bin]
+        if len(idx) == 0:
+            continue
+
+        band_peak = float(peak_mag_per_bin[idx].max())
+        band_peak_bin = idx[np.argmax(peak_mag_per_bin[idx])]
+        band_peak_freq = float(freqs[band_peak_bin])
+        band_peak_time = float(peak_time_per_bin[band_peak_bin])
+
+        band_rise = float(max_rise_per_bin[idx].max())
+        band_rise_bin = idx[np.argmax(max_rise_per_bin[idx])]
+        band_rise_freq = float(freqs[band_rise_bin])
+        band_rise_time = float(rise_time_per_bin[band_rise_bin])
+
+        band_change = float(total_change_per_bin[idx].sum())
+        band_pos = pos_dS[:, idx]
+        flat = int(np.argmax(band_pos))
+        t_rel, f_rel = np.unravel_index(flat, band_pos.shape)
+        f_idx = idx[f_rel]
+        fastest_time = float(times[t_rel + 1])
+        fastest_freq = float(freqs[f_idx])
+        fastest_rise = float(pos_dS[t_rel, f_idx])
+
+        band_rows.append([
+            float(lo), float(hi), band_peak, band_peak_freq, band_peak_time,
+            band_rise, band_rise_freq, band_rise_time, band_change,
+            fastest_time, fastest_freq, fastest_rise,
+        ])
+
+    peak_bin_idx = start_bin + int(np.argmax(peak_mag_per_bin[start_bin:]))
+    rise_bin_idx = start_bin + int(np.argmax(max_rise_per_bin[start_bin:]))
+    change_bin_idx = start_bin + int(np.argmax(total_change_per_bin[start_bin:]))
+    top_band = max(band_rows, key=lambda r: r[8])
+
+    summary = {
+        "sample_rate_hz": int(sr),
+        "frames": int(S.shape[0]),
+        "top_peak_freq_hz": float(freqs[peak_bin_idx]),
+        "top_peak_magnitude": float(peak_mag_per_bin[peak_bin_idx]),
+        "top_peak_time_s": float(peak_time_per_bin[peak_bin_idx]),
+        "top_rise_freq_hz": float(freqs[rise_bin_idx]),
+        "top_rise_value": float(max_rise_per_bin[rise_bin_idx]),
+        "top_rise_time_s": float(rise_time_per_bin[rise_bin_idx]),
+        "top_change_freq_hz": float(freqs[change_bin_idx]),
+        "top_change_value": float(total_change_per_bin[change_bin_idx]),
+        "top_band_lo_hz": float(top_band[0]),
+        "top_band_hi_hz": float(top_band[1]),
+        "top_band_total_change": float(top_band[8]),
+        "top_band_rise": float(top_band[5]),
+        "top_band_peak": float(top_band[2]),
+    }
+    aux = {
+        "S": S,
+        "freqs": freqs,
+        "times": times,
+        "flux_times": times[1:],
+        "flux_values": total_positive_flux_per_frame,
+    }
+    return bins_peak_rows, bins_rise_rows, bins_change_rows, band_rows, summary, aux
+
+# ---------- Visuals ----------
+def save_spectrogram_png(outdir: Path, file_label: str, aux: dict, summary: dict) -> Optional[str]:
+    if not HAVE_MPL:
+        return None
+    S = aux["S"]
+    freqs = aux["freqs"]
+    times = aux["times"]
+    eps = 1e-10
+    spec_db = 20.0 * np.log10(S + eps)
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+    t0 = 0.0
+    t1 = float(times[-1]) if len(times) else 0.0
+    f0 = float(freqs[0]) if len(freqs) else 0.0
+    f1 = float(freqs[-1]) if len(freqs) else 0.0
+
+    im = ax.imshow(spec_db.T, origin="lower", aspect="auto", extent=[t0, t1, f0, f1])
+    fig.colorbar(im, ax=ax, label="Magnitude (dB)")
+    ax.scatter([summary["top_peak_time_s"]], [summary["top_peak_freq_hz"]], marker="o", s=50, label="Top peak")
+    ax.scatter([summary["top_rise_time_s"]], [summary["top_rise_freq_hz"]], marker="x", s=70, label="Top rise")
+    ax.set_title(f"Spectrogram: {file_label}")
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Frequency (Hz)")
+    ax.legend()
+
+    path = outdir / "spectrogram.png"
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path.name
+
+def save_top_bands_png(outdir: Path, file_label: str, band_rows: list, value_index: int, title: str, filename: str, top_n: int = 12) -> Optional[str]:
+    if not HAVE_MPL or not band_rows:
+        return None
+    rows = sorted(band_rows, key=lambda r: r[value_index], reverse=True)[:top_n]
+    labels = [hz_label(r[0], r[1]) for r in rows][::-1]
+    values = [r[value_index] for r in rows][::-1]
+
+    fig, ax = plt.subplots(figsize=(10, max(4, 0.45 * len(labels) + 1.5)))
+    ax.barh(labels, values)
+    ax.set_title(f"{title}: {file_label}")
+    ax.set_xlabel(title)
+    ax.set_ylabel("Band")
+
+    path = outdir / filename
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path.name
+
+def save_flux_png(outdir: Path, file_label: str, aux: dict) -> Optional[str]:
+    if not HAVE_MPL:
+        return None
+    t = aux["flux_times"]
+    y = aux["flux_values"]
+    if len(t) == 0 or len(y) == 0:
+        return None
+
+    fig, ax = plt.subplots(figsize=(12, 4.5))
+    ax.plot(t, y)
+    ax.set_title(f"Positive spectral flux over time: {file_label}")
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Flux")
+
+    path = outdir / "flux.png"
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path.name
+
+# ---------- Worker ----------
+def analyze_one(input_path_str: str, output_dir_str: str, settings_dict: dict) -> JobResult:
+    input_path = Path(input_path_str)
+    outdir = Path(output_dir_str)
+    settings = Settings(**settings_dict)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    err_log = outdir / "error.log"
+    out_log = outdir / "stdout.log"
+
+    try:
+        duration = ffprobe_duration(input_path)
+
+        fd, tmp_name = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            decode_to_wav(input_path, tmp_path, settings.sample_rate)
+            sr, x = read_wav_mono(tmp_path)
+            bins_peak_rows, bins_rise_rows, bins_change_rows, band_rows, summary, aux = analyze_audio(
+                x, sr, settings.window_size, settings.hop_size, settings.band_width_hz
+            )
+        finally:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+        write_csv(outdir / "bins_peak.csv",
+                  ["bin_index", "frequency_hz", "peak_magnitude", "peak_time_s"],
+                  bins_peak_rows)
+        write_csv(outdir / "bins_rise.csv",
+                  ["bin_index", "frequency_hz", "max_instantaneous_rise", "rise_time_s"],
+                  bins_rise_rows)
+        write_csv(outdir / "bins_change.csv",
+                  ["bin_index", "frequency_hz", "total_change"],
+                  bins_change_rows)
+        write_csv(outdir / "bands_summary.csv",
+                  ["band_lo_hz", "band_hi_hz", "band_peak_magnitude", "band_peak_freq_hz",
+                   "band_peak_time_s", "band_max_rise", "band_rise_freq_hz", "band_rise_time_s",
+                   "band_total_change", "band_fastest_event_time_s", "band_fastest_event_freq_hz",
+                   "band_fastest_event_rise"],
+                  band_rows)
+
+        visuals = []
+        if settings.visuals and HAVE_MPL:
+            file_label = input_path.name
+            for maybe in [
+                save_spectrogram_png(outdir, file_label, aux, summary),
+                save_top_bands_png(outdir, file_label, band_rows, 8, "Top bands by total change", "top_bands_change.png", settings.top_n_bands),
+                save_top_bands_png(outdir, file_label, band_rows, 5, "Top bands by max rise", "top_bands_rise.png", settings.top_n_bands),
+                save_top_bands_png(outdir, file_label, band_rows, 2, "Top bands by peak magnitude", "top_bands_peak.png", settings.top_n_bands),
+                save_flux_png(outdir, file_label, aux),
+            ]:
+                if maybe:
+                    visuals.append(maybe)
+
+        with out_log.open("w") as f:
+            f.write(f"OK: {input_path}\n")
+            f.write(f"Output: {outdir}\n")
+            if settings.visuals and not HAVE_MPL:
+                f.write("Visual outputs skipped because matplotlib is not installed.\n")
+
+        with (outdir / "report.txt").open("w") as f:
+            f.write(f"File: {input_path}\n")
+            f.write(f"Duration (s): {'' if duration is None else duration:.6f}\n" if duration is not None else "Duration (s): unknown\n")
+            f.write(f"Sample rate (Hz): {summary['sample_rate_hz']}\n")
+            f.write(f"Frames: {summary['frames']}\n")
+            f.write(f"Top peak: {summary['top_peak_freq_hz']:.3f} Hz at {summary['top_peak_time_s']:.6f} s, magnitude={summary['top_peak_magnitude']:.6f}\n")
+            f.write(f"Top rise: {summary['top_rise_freq_hz']:.3f} Hz at {summary['top_rise_time_s']:.6f} s, rise={summary['top_rise_value']:.6f}\n")
+            f.write(f"Top change: {summary['top_change_freq_hz']:.3f} Hz, total_change={summary['top_change_value']:.6f}\n")
+            f.write(
+                f"Top band by total change: {summary['top_band_lo_hz']:.0f}-{summary['top_band_hi_hz']:.0f} Hz, "
+                f"total_change={summary['top_band_total_change']:.6f}, rise={summary['top_band_rise']:.6f}, peak={summary['top_band_peak']:.6f}\n"
+            )
+            if visuals:
+                f.write("Visual outputs:\n")
+                for v in visuals:
+                    f.write(f"  - {v}\n")
+            elif settings.visuals:
+                f.write("Visual outputs: none generated.\n")
+
+        return JobResult(
+            input_path=str(input_path),
+            output_dir=str(outdir),
+            ok=True,
+            duration_s=duration,
+            sample_rate_hz=summary["sample_rate_hz"],
+            frames=summary["frames"],
+            top_peak_freq_hz=summary["top_peak_freq_hz"],
+            top_peak_magnitude=summary["top_peak_magnitude"],
+            top_peak_time_s=summary["top_peak_time_s"],
+            top_rise_freq_hz=summary["top_rise_freq_hz"],
+            top_rise_value=summary["top_rise_value"],
+            top_rise_time_s=summary["top_rise_time_s"],
+            top_change_freq_hz=summary["top_change_freq_hz"],
+            top_change_value=summary["top_change_value"],
+            top_band_lo_hz=summary["top_band_lo_hz"],
+            top_band_hi_hz=summary["top_band_hi_hz"],
+            top_band_total_change=summary["top_band_total_change"],
+            top_band_rise=summary["top_band_rise"],
+            top_band_peak=summary["top_band_peak"],
+            visuals_generated=visuals,
+        )
+    except Exception as exc:
+        detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+        with err_log.open("w") as f:
+            f.write(traceback.format_exc())
+        return JobResult(input_path=str(input_path), output_dir=str(outdir), ok=False, error=detail)
+
+# ---------- Composite summaries ----------
+def chunked(seq, n: int):
+    for i in range(0, len(seq), n):
+        yield seq[i:i+n]
+
+def generate_grouped_composites(report_dir: Path) -> list[str]:
+    if not HAVE_MPL:
+        (report_dir / "composite_generation.log").write_text("Composite skipped: matplotlib not installed.\n")
+        return []
+
+    all_pngs = sorted(
+        p for p in report_dir.rglob("*.png")
+        if not p.name.startswith("composite_summary")
+    )
+    if not all_pngs:
+        (report_dir / "composite_generation.log").write_text("Composite skipped: no PNG files found.\n")
+        return []
+
+    grouped: dict[str, list[Path]] = {name: [] for name, _ in VISUAL_TYPES}
+    other: list[Path] = []
+
+    for p in all_pngs:
+        matched = False
+        for filename, _label in VISUAL_TYPES:
+            if p.name == filename:
+                grouped[filename].append(p)
+                matched = True
+                break
+        if not matched:
+            other.append(p)
+
+    section_defs = []
+    for filename, label in VISUAL_TYPES:
+        items = grouped.get(filename, [])
+        if items:
+            section_defs.append((label, items))
+    if other:
+        section_defs.append(("Other PNG Outputs", other))
+
+    written = []
+    per_page = 12
+    cols = 3
+
+    for label, items in section_defs:
+        total_parts = math.ceil(len(items) / per_page)
+        for part_idx, page_items in enumerate(chunked(items, per_page), start=1):
+            page_rows = math.ceil(len(page_items) / cols)
+            fig, axes = plt.subplots(page_rows, cols, figsize=(cols * 5.2, page_rows * 4.0))
+            if hasattr(axes, "ravel"):
+                axes = axes.ravel()
+            else:
+                axes = [axes]
+            for ax in axes:
+                ax.axis("off")
+
+            for ax, img_path in zip(axes, page_items):
+                try:
+                    img = mpimg.imread(img_path)
+                    ax.imshow(img)
+                except Exception as exc:
+                    ax.text(0.5, 0.5, f"Could not load image:\n{img_path.name}\n{exc}", ha="center", va="center")
+                rel_parent = img_path.parent.relative_to(report_dir)
+                caption = f"{rel_parent}\n{img_path.name}" if str(rel_parent) != "." else img_path.name
+                ax.set_title(caption, fontsize=9)
+                ax.axis("off")
+
+            part_suffix = "" if total_parts == 1 else f" ({part_idx}/{total_parts})"
+            fig.suptitle(f"{label}{part_suffix}", fontsize=16)
+            fig.tight_layout(rect=[0, 0, 1, 0.97])
+
+            safe = (
+                label.lower()
+                .replace(" ", "_")
+                .replace("/", "_")
+                .replace("(", "")
+                .replace(")", "")
+            )
+            if total_parts == 1:
+                out_name = f"composite_summary_{safe}.png"
+            else:
+                out_name = f"composite_summary_{safe}_page_{part_idx:03d}.png"
+            out_path = report_dir / out_name
+            fig.savefig(out_path, dpi=150)
+            plt.close(fig)
+            written.append(out_name)
+
+    with (report_dir / "composite_generation.log").open("w") as f:
+        f.write("Grouped composite generation complete.\n")
+        f.write(f"Source PNG count: {len(all_pngs)}\n")
+        f.write("Generated files:\n")
+        for name in written:
+            f.write(f"  {name}\n")
+
+    return written
+
+# ---------- HTML ----------
+def rel(a: Path, b: Path) -> str:
+    return os.path.relpath(a, b)
+
+def generate_html_index(report_dir: Path, results: list[JobResult], composite_files: list[str]):
+    index = report_dir / "index.html"
+    rows = []
+    ok_results = [r for r in results if r.ok]
+    fail_results = [r for r in results if not r.ok]
+
+    def fmt(v, digits=3):
+        return "" if v is None else f"{v:.{digits}f}"
+
+    for r in sorted(ok_results, key=lambda x: (x.input_path.lower())):
+        out = Path(r.output_dir)
+        spect = out / "spectrogram.png"
+        thumb_html = f'<img src="{html.escape(rel(spect, report_dir))}" alt="spectrogram">' if spect.exists() else ""
+        report_rel = html.escape(rel(out / "report.txt", report_dir))
+        bands_rel = html.escape(rel(out / "bands_summary.csv", report_dir))
+        dir_rel = html.escape(rel(out, report_dir))
+        rows.append(f"""
+        <tr>
+          <td class="thumb">{thumb_html}</td>
+          <td><div class="file">{html.escape(Path(r.input_path).name)}</div><div class="path">{html.escape(r.input_path)}</div></td>
+          <td>{fmt(r.duration_s, 3)}</td>
+          <td>{fmt(r.top_peak_freq_hz, 1)}</td>
+          <td>{fmt(r.top_rise_freq_hz, 1)}</td>
+          <td>{fmt(r.top_band_lo_hz, 0)}–{fmt(r.top_band_hi_hz, 0)}</td>
+          <td>{fmt(r.top_band_total_change, 3)}</td>
+          <td><a href="{dir_rel}/">folder</a> · <a href="{report_rel}">report</a> · <a href="{bands_rel}">bands</a></td>
+        </tr>
+        """)
+
+    composite_html = ""
+    if composite_files:
+        items = []
+        for name in composite_files:
+            items.append(f'<div class="composite"><a href="{html.escape(name)}"><img src="{html.escape(name)}" alt="{html.escape(name)}"></a><div>{html.escape(name)}</div></div>')
+        composite_html = "<h2>Grouped composite summaries</h2><div class='composites'>" + "".join(items) + "</div>"
+
+    fail_html = ""
+    if fail_results:
+        fail_rows = []
+        for r in fail_results:
+            err_path = Path(r.output_dir) / "error.log"
+            link = html.escape(rel(err_path, report_dir)) if err_path.exists() else ""
+            link_html = f'<a href="{link}">error.log</a>' if link else ''
+            fail_rows.append(
+                f"<tr><td>{html.escape(r.input_path)}</td><td>{html.escape(r.error)}</td><td>{link_html}</td></tr>"
+            )
+        fail_html = (
+            "<h2>Failures</h2>"
+            "<table><thead><tr><th>File</th><th>Error</th><th>Details</th></tr></thead><tbody>"
+            + "".join(fail_rows) + "</tbody></table>"
+        )
+
+    content = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>audio-analyze report</title>
+<style>
+body {{ font-family: Arial, sans-serif; margin: 24px; color: #222; background: #fafafa; }}
+h1,h2 {{ margin: 0 0 12px; }}
+.summary {{ margin: 0 0 22px; padding: 14px 16px; background: #fff; border: 1px solid #ddd; border-radius: 10px; }}
+table {{ width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #ddd; }}
+th, td {{ border-bottom: 1px solid #eee; padding: 8px 10px; vertical-align: top; text-align: left; }}
+th {{ background: #f3f3f3; position: sticky; top: 0; }}
+.thumb img {{ width: 180px; height: auto; border: 1px solid #ddd; border-radius: 6px; }}
+.file {{ font-weight: bold; }}
+.path {{ color: #666; font-size: 12px; }}
+.composites {{ display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 24px; }}
+.composite {{ width: 320px; background: #fff; border: 1px solid #ddd; border-radius: 10px; padding: 10px; }}
+.composite img {{ width: 100%; height: auto; border-radius: 6px; border: 1px solid #ddd; }}
+.small {{ color: #666; font-size: 12px; }}
+</style>
+</head>
+<body>
+<h1>audio-analyze report</h1>
+<div class="summary">
+  <div><strong>Files analyzed:</strong> {len(ok_results)}</div>
+  <div><strong>Failures:</strong> {len(fail_results)}</div>
+  <div><strong>Visuals:</strong> {"enabled" if HAVE_MPL else "disabled (matplotlib unavailable)"}</div>
+</div>
+{composite_html}
+<h2>Per-file results</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Preview</th>
+      <th>File</th>
+      <th>Duration (s)</th>
+      <th>Top peak (Hz)</th>
+      <th>Top rise (Hz)</th>
+      <th>Top band (Hz)</th>
+      <th>Top band change</th>
+      <th>Links</th>
+    </tr>
+  </thead>
+  <tbody>
+    {''.join(rows)}
+  </tbody>
+</table>
+{fail_html}
+</body>
+</html>
+"""
+    index.write_text(content, encoding="utf-8")
+
+# ---------- CLI ----------
+def dependency_report():
+    print("Dependency check")
+    print("----------------")
+    for name in ("ffmpeg", "ffprobe"):
+        print(f"{name:10} {'OK' if command_exists(name) else 'MISSING'}")
+    print(f"{'numpy':10} {'OK'}")
+    print(f"{'matplotlib':10} {'OK' if HAVE_MPL else 'OPTIONAL / MISSING'}")
+    print(f"{'tqdm':10} {'OK' if HAVE_TQDM else 'OPTIONAL / MISSING'}")
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog="audio-analyze",
+        description="Batch analyze audio files and generate CSV/PNG/HTML reports.",
+    )
+    p.add_argument("input", help="Input directory to scan recursively.")
+    p.add_argument("--report", default="./analysis", help="Output report directory.")
+    p.add_argument("--ext", action="append", default=[".ogg"], help="Extension to include; repeatable. Default: .ogg")
+    p.add_argument("--sample-rate", type=int, default=48000)
+    p.add_argument("--window-size", type=int, default=2048)
+    p.add_argument("--hop-size", type=int, default=128)
+    p.add_argument("--band-width-hz", type=int, default=100)
+    p.add_argument("--top-n-bands", type=int, default=12)
+    p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 1))
+    p.add_argument("--no-visuals", action="store_true", help="Skip PNG visual generation.")
+    p.add_argument("--no-html", action="store_true", help="Skip index.html generation.")
+    p.add_argument("--no-composites", action="store_true", help="Skip grouped composite summary generation.")
+    p.add_argument("--check", action="store_true", help="Only run dependency checks and exit.")
+    return p.parse_args()
+
+def scan_files(input_dir: Path, extensions: list[str]) -> list[Path]:
+    wanted = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
+    files = []
+    for p in input_dir.rglob("*"):
+        if p.is_file() and p.suffix.lower() in wanted:
+            files.append(p)
+    return sorted(files)
+
+def progress_iter(total: int, desc: str):
+    if HAVE_TQDM:
+        return tqdm(total=total, desc=desc, unit="file")
+    return None
+
+def main():
+    args = parse_args()
+
+    dependency_report()
+    if args.check:
+        return 0
+
+    if not command_exists("ffmpeg") or not command_exists("ffprobe"):
+        eprint("Fatal: ffmpeg and ffprobe are required.")
+        return 2
+
+    input_dir = expand(args.input)
+    report_dir = expand(args.report)
+
+    if not input_dir.is_dir():
+        eprint(f"Fatal: input directory not found: {input_dir}")
+        return 2
+
+    settings = Settings(
+        sample_rate=args.sample_rate,
+        window_size=args.window_size,
+        hop_size=args.hop_size,
+        band_width_hz=args.band_width_hz,
+        top_n_bands=args.top_n_bands,
+        workers=max(1, args.workers),
+        html=not args.no_html,
+        visuals=(not args.no_visuals),
+    )
+
+    files = scan_files(input_dir, args.ext)
+    if not files:
+        eprint(f"No matching files found in: {input_dir}")
+        return 1
+
+    report_dir.mkdir(parents=True, exist_ok=True)
+    master_summary = report_dir / "master_summary.csv"
+    failures = report_dir / "failures.csv"
+
+    print()
+    print("Plan")
+    print("----")
+    print(f"Input directory : {input_dir}")
+    print(f"Report directory: {report_dir}")
+    print(f"Files found     : {len(files)}")
+    print(f"Workers         : {settings.workers}")
+    print(f"Visuals         : {'on' if settings.visuals else 'off'}")
+    print(f"HTML            : {'on' if settings.html else 'off'}")
+    print()
+
+    futures = []
+    results: list[JobResult] = []
+    settings_dict = settings.__dict__.copy()
+
+    with ProcessPoolExecutor(max_workers=settings.workers) as ex:
+        for path in files:
+            outdir = report_dir / sanitize_path(path)
+            futures.append(ex.submit(analyze_one, str(path), str(outdir), settings_dict))
+
+        bar = progress_iter(len(futures), "Analyzing")
+        done_count = 0
+        for fut in as_completed(futures):
+            res = fut.result()
+            results.append(res)
+            done_count += 1
+            if bar is not None:
+                bar.update(1)
+            else:
+                print(f"[{done_count}/{len(futures)}] {'OK' if res.ok else 'FAIL'} {res.input_path}")
+        if bar is not None:
+            bar.close()
+
+    results.sort(key=lambda r: r.input_path.lower())
+
+    with master_summary.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "file_path", "file_name", "duration_s", "sample_rate_hz", "frames",
+            "top_peak_freq_hz", "top_peak_magnitude", "top_peak_time_s",
+            "top_rise_freq_hz", "top_rise_value", "top_rise_time_s",
+            "top_change_freq_hz", "top_change_value",
+            "top_band_lo_hz", "top_band_hi_hz", "top_band_total_change", "top_band_rise", "top_band_peak",
+            "output_dir"
+        ])
+        for r in results:
+            if not r.ok:
+                continue
+            w.writerow([
+                r.input_path, Path(r.input_path).name, "" if r.duration_s is None else f"{r.duration_s:.6f}",
+                r.sample_rate_hz, r.frames,
+                f"{r.top_peak_freq_hz:.6f}", f"{r.top_peak_magnitude:.6f}", f"{r.top_peak_time_s:.6f}",
+                f"{r.top_rise_freq_hz:.6f}", f"{r.top_rise_value:.6f}", f"{r.top_rise_time_s:.6f}",
+                f"{r.top_change_freq_hz:.6f}", f"{r.top_change_value:.6f}",
+                f"{r.top_band_lo_hz:.6f}", f"{r.top_band_hi_hz:.6f}", f"{r.top_band_total_change:.6f}",
+                f"{r.top_band_rise:.6f}", f"{r.top_band_peak:.6f}",
+                r.output_dir,
+            ])
+
+    with failures.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["file_path", "error", "output_dir"])
+        for r in results:
+            if not r.ok:
+                w.writerow([r.input_path, r.error, r.output_dir])
+
+    composite_files = []
+    if settings.visuals and not args.no_composites:
+        print("Generating grouped composite summaries...")
+        composite_files = generate_grouped_composites(report_dir)
+
+    if settings.html:
+        print("Generating HTML index...")
+        generate_html_index(report_dir, results, composite_files)
+
+    ok_count = sum(1 for r in results if r.ok)
+    fail_count = sum(1 for r in results if not r.ok)
+
+    print()
+    print("Done.")
+    print(f"Successful files: {ok_count}")
+    print(f"Failed files    : {fail_count}")
+    print(f"Master summary  : {master_summary}")
+    print(f"Failures        : {failures}")
+    if settings.html:
+        print(f"HTML index      : {report_dir / 'index.html'}")
+    if composite_files:
+        print("Composite files :")
+        for name in composite_files:
+            print(f"  - {report_dir / name}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
